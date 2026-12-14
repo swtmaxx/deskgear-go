@@ -22,6 +22,7 @@ const (
 	fileFlagOverlapped = 0x40000000
 	invalidHandle      = ^uintptr(0)
 	waitObject0        = 0
+	errorIOPending     = syscall.Errno(997)
 )
 
 var (
@@ -43,13 +44,15 @@ var (
 	procSetupDiGetIfaceDet  = setupapiDLL.NewProc("SetupDiGetDeviceInterfaceDetailW")
 	procSetupDiDestroyInfo  = setupapiDLL.NewProc("SetupDiDestroyDeviceInfoList")
 
-	procCreateFileW         = kernel32DLL.NewProc("CreateFileW")
-	procCloseHandle         = kernel32DLL.NewProc("CloseHandle")
-	procWriteFile           = kernel32DLL.NewProc("WriteFile")
-	procReadFile            = kernel32DLL.NewProc("ReadFile")
-	procCreateEventW        = kernel32DLL.NewProc("CreateEventW")
-	procWaitForSingleObject = kernel32DLL.NewProc("WaitForSingleObject")
-	procCancelIo            = kernel32DLL.NewProc("CancelIo")
+	procCreateFileW          = kernel32DLL.NewProc("CreateFileW")
+	procCloseHandle          = kernel32DLL.NewProc("CloseHandle")
+	procWriteFile            = kernel32DLL.NewProc("WriteFile")
+	procReadFile             = kernel32DLL.NewProc("ReadFile")
+	procCreateEventW         = kernel32DLL.NewProc("CreateEventW")
+	procResetEvent           = kernel32DLL.NewProc("ResetEvent")
+	procWaitForSingleObject  = kernel32DLL.NewProc("WaitForSingleObject")
+	procCancelIoEx           = kernel32DLL.NewProc("CancelIoEx")
+	procGetOverlappedResult  = kernel32DLL.NewProc("GetOverlappedResult")
 )
 
 type guid struct {
@@ -100,6 +103,14 @@ type overlapped struct {
 	hEvent       uintptr
 }
 
+func detailDataCbSize() uint32 {
+	// SP_DEVICE_INTERFACE_DETAIL_DATA_W: 4-byte cbSize + WCHAR[1] => 6 bytes on 32-bit, 8 bytes on 64-bit.
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		return 8
+	}
+	return 6
+}
+
 func findHIDPaths(vid, pid, usagePage uint16) []string {
 	var hidGuid guid
 	procHidDGetHidGuid.Call(uintptr(unsafe.Pointer(&hidGuid)))
@@ -125,10 +136,7 @@ func findHIDPaths(vid, pid, usagePage uint16) []string {
 			continue
 		}
 		buf := make([]byte, reqSize)
-		*(*uint32)(unsafe.Pointer(&buf[0])) = uint32(unsafe.Sizeof(uintptr(0)))
-		if unsafe.Sizeof(uintptr(0)) == 8 {
-			*(*uint32)(unsafe.Pointer(&buf[0])) = 8
-		}
+		*(*uint32)(unsafe.Pointer(&buf[0])) = detailDataCbSize()
 		okDet, _, _ := procSetupDiGetIfaceDet.Call(devInfo, uintptr(unsafe.Pointer(&ifData)), uintptr(unsafe.Pointer(&buf[0])), uintptr(reqSize), 0, 0)
 		if okDet == 0 {
 			continue
@@ -180,7 +188,81 @@ func openHID(path string, rw bool) uintptr {
 	return h
 }
 
-func exchangeReport(path string, out []byte, inSize int, expectID byte) ([]byte, error) {
+// writeOverlapped writes out to an overlapped HID handle and waits up to timeoutMs.
+// On timeout it cancels the specific I/O via CancelIoEx and waits for GetOverlappedResult
+// before returning so the driver never writes to freed memory.
+func writeOverlapped(h, ev uintptr, out []byte, timeoutMs uint32) error {
+	if len(out) == 0 {
+		return fmt.Errorf("空 HID 写缓冲区")
+	}
+	procResetEvent.Call(ev)
+	ov := overlapped{hEvent: ev}
+	var written uint32
+	ok, _, lastErr := procWriteFile.Call(
+		h,
+		uintptr(unsafe.Pointer(&out[0])),
+		uintptr(len(out)),
+		uintptr(unsafe.Pointer(&written)),
+		uintptr(unsafe.Pointer(&ov)),
+	)
+	if ok != 0 {
+		return nil
+	}
+	if errno, okErr := lastErr.(syscall.Errno); !okErr || errno != errorIOPending {
+		return fmt.Errorf("HID 写入失败: %v", lastErr)
+	}
+	w, _, _ := procWaitForSingleObject.Call(ev, uintptr(timeoutMs))
+	if w != waitObject0 {
+		procCancelIoEx.Call(h, uintptr(unsafe.Pointer(&ov)))
+		var n uint32
+		procGetOverlappedResult.Call(h, uintptr(unsafe.Pointer(&ov)), uintptr(unsafe.Pointer(&n)), 1)
+		return fmt.Errorf("HID 写入超时")
+	}
+	var n uint32
+	okRes, _, resErr := procGetOverlappedResult.Call(h, uintptr(unsafe.Pointer(&ov)), uintptr(unsafe.Pointer(&n)), 1)
+	if okRes == 0 {
+		return fmt.Errorf("HID 写入未完成: %v", resErr)
+	}
+	return nil
+}
+
+// readOverlapped reads into buf from an overlapped HID handle and waits up to timeoutMs.
+func readOverlapped(h, ev uintptr, buf []byte, timeoutMs uint32) (int, error) {
+	if len(buf) == 0 {
+		return 0, fmt.Errorf("空 HID 读缓冲区")
+	}
+	procResetEvent.Call(ev)
+	ov := overlapped{hEvent: ev}
+	var readBytes uint32
+	ok, _, lastErr := procReadFile.Call(
+		h,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+		uintptr(unsafe.Pointer(&readBytes)),
+		uintptr(unsafe.Pointer(&ov)),
+	)
+	if ok != 0 {
+		return int(readBytes), nil
+	}
+	if errno, okErr := lastErr.(syscall.Errno); !okErr || errno != errorIOPending {
+		return 0, fmt.Errorf("HID 读取失败: %v", lastErr)
+	}
+	w, _, _ := procWaitForSingleObject.Call(ev, uintptr(timeoutMs))
+	if w != waitObject0 {
+		procCancelIoEx.Call(h, uintptr(unsafe.Pointer(&ov)))
+		var n uint32
+		procGetOverlappedResult.Call(h, uintptr(unsafe.Pointer(&ov)), uintptr(unsafe.Pointer(&n)), 1)
+		return 0, fmt.Errorf("HID 读取超时")
+	}
+	var n uint32
+	okRes, _, resErr := procGetOverlappedResult.Call(h, uintptr(unsafe.Pointer(&ov)), uintptr(unsafe.Pointer(&n)), 1)
+	if okRes == 0 {
+		return 0, fmt.Errorf("HID 读取未完成: %v", resErr)
+	}
+	return int(n), nil
+}
+
+func exchangeReport(path string, out []byte, inSize int, match func([]byte) bool) ([]byte, error) {
 	h := openHID(path, true)
 	if h == invalidHandle {
 		return nil, fmt.Errorf("打开 HID 设备失败")
@@ -188,34 +270,34 @@ func exchangeReport(path string, out []byte, inSize int, expectID byte) ([]byte,
 	defer procCloseHandle.Call(h)
 
 	evW, _, _ := procCreateEventW.Call(0, 1, 0, 0)
-	evR, _, _ := procCreateEventW.Call(0, 1, 0, 0)
+	if evW == 0 {
+		return nil, fmt.Errorf("创建写事件句柄失败")
+	}
 	defer procCloseHandle.Call(evW)
+
+	evR, _, _ := procCreateEventW.Call(0, 1, 0, 0)
+	if evR == 0 {
+		return nil, fmt.Errorf("创建读事件句柄失败")
+	}
 	defer procCloseHandle.Call(evR)
 
-	ovW := overlapped{hEvent: evW}
-	var written uint32
-	okW, _, _ := procWriteFile.Call(h, uintptr(unsafe.Pointer(&out[0])), uintptr(len(out)), uintptr(unsafe.Pointer(&written)), uintptr(unsafe.Pointer(&ovW)))
-	if okW == 0 {
-		procWaitForSingleObject.Call(evW, 300)
+	if err := writeOverlapped(h, evW, out, 300); err != nil {
+		return nil, err
 	}
 
 	inBuf := make([]byte, inSize)
-	for attempt := 0; attempt < 5; attempt++ {
-		ovR := overlapped{hEvent: evR}
-		var readBytes uint32
-		okR, _, _ := procReadFile.Call(h, uintptr(unsafe.Pointer(&inBuf[0])), uintptr(len(inBuf)), uintptr(unsafe.Pointer(&readBytes)), uintptr(unsafe.Pointer(&ovR)))
-		if okR == 0 {
-			w, _, _ := procWaitForSingleObject.Call(evR, 400)
-			if w != waitObject0 {
-				procCancelIo.Call(h)
-				return nil, fmt.Errorf("读取超时")
-			}
+	for attempt := 0; attempt < 6; attempt++ {
+		n, err := readOverlapped(h, evR, inBuf, 400)
+		if err != nil {
+			return nil, err
 		}
-		if inBuf[0] == expectID {
-			return inBuf, nil
+		if n > 0 && match(inBuf[:n]) {
+			res := make([]byte, len(inBuf))
+			copy(res, inBuf)
+			return res, nil
 		}
 	}
-	return nil, fmt.Errorf("未收到匹配的 HID 响应 (expect 0x%02x)", expectID)
+	return nil, fmt.Errorf("未收到匹配的 HID 响应")
 }
 
 func QueryMchoseG87() DeviceStatus {
@@ -232,8 +314,10 @@ func QueryMchoseG87() DeviceStatus {
 	req[1] = 0x4A
 	req[2] = 0x01
 	for _, p := range paths {
-		resp, err := exchangeReport(p, req, 20, 0x13)
-		if err == nil && len(resp) >= 6 && resp[1] == 0x4A && resp[5] <= 100 {
+		resp, err := exchangeReport(p, req, 20, func(b []byte) bool {
+			return len(b) >= 6 && b[0] == 0x13 && b[1] == 0x4A && b[5] <= 100
+		})
+		if err == nil {
 			st.Battery = int(resp[5])
 			return st
 		}
@@ -262,35 +346,38 @@ func QueryG87Performance() (G87Performance, error) {
 		}
 		evW, _, _ := procCreateEventW.Call(0, 1, 0, 0)
 		evR, _, _ := procCreateEventW.Call(0, 1, 0, 0)
-		ovW := overlapped{hEvent: evW}
-		var written uint32
-		okW, _, _ := procWriteFile.Call(h, uintptr(unsafe.Pointer(&req[0])), 20, uintptr(unsafe.Pointer(&written)), uintptr(unsafe.Pointer(&ovW)))
-		if okW == 0 {
-			procWaitForSingleObject.Call(evW, 300)
+		if evW == 0 || evR == 0 {
+			if evW != 0 {
+				procCloseHandle.Call(evW)
+			}
+			if evR != 0 {
+				procCloseHandle.Call(evR)
+			}
+			procCloseHandle.Call(h)
+			continue
 		}
 
 		var payload []byte
-		for chunk := 0; chunk < 14; chunk++ {
+		if err := writeOverlapped(h, evW, req, 300); err == nil {
 			inBuf := make([]byte, 20)
-			ovR := overlapped{hEvent: evR}
-			var rb uint32
-			okR, _, _ := procReadFile.Call(h, uintptr(unsafe.Pointer(&inBuf[0])), 20, uintptr(unsafe.Pointer(&rb)), uintptr(unsafe.Pointer(&ovR)))
-			if okR == 0 {
-				if w, _, _ := procWaitForSingleObject.Call(evR, 500); w != waitObject0 {
-					procCancelIo.Call(h)
+			for chunk := 0; chunk < 14; chunk++ {
+				n, rErr := readOverlapped(h, evR, inBuf, 500)
+				if rErr != nil || n < 5 {
 					break
 				}
-			}
-			if inBuf[0] == 0x13 && inBuf[1] == 0x44 {
-				total := int(inBuf[2])
-				seq := int(inBuf[3])
-				clen := int(inBuf[4])
-				if clen > 14 {
-					clen = 14
-				}
-				payload = append(payload, inBuf[5:5+clen]...)
-				if seq+1 >= total {
-					break
+				if inBuf[0] == 0x13 && inBuf[1] == 0x44 {
+					total := int(inBuf[2])
+					seq := int(inBuf[3])
+					clen := int(inBuf[4])
+					if clen > 14 {
+						clen = 14
+					}
+					if 5+clen <= len(inBuf) {
+						payload = append(payload, inBuf[5:5+clen]...)
+					}
+					if seq+1 >= total {
+						break
+					}
 				}
 			}
 		}
@@ -343,8 +430,19 @@ func WriteG87Performance(perf G87Performance) error {
 		}
 		evW, _, _ := procCreateEventW.Call(0, 1, 0, 0)
 		evR, _, _ := procCreateEventW.Call(0, 1, 0, 0)
-		okAll := true
+		if evW == 0 || evR == 0 {
+			if evW != 0 {
+				procCloseHandle.Call(evW)
+			}
+			if evR != 0 {
+				procCloseHandle.Call(evR)
+			}
+			procCloseHandle.Call(h)
+			continue
+		}
 
+		okAll := true
+		ackBuf := make([]byte, 20)
 		for seq := 0; seq < totalChunks; seq++ {
 			start := seq * 14
 			end := start + 14
@@ -367,25 +465,13 @@ func WriteG87Performance(perf G87Performance) error {
 			}
 			pkt[19] = sum
 
-			ovW := overlapped{hEvent: evW}
-			var written uint32
-			okW, _, _ := procWriteFile.Call(h, uintptr(unsafe.Pointer(&pkt[0])), 20, uintptr(unsafe.Pointer(&written)), uintptr(unsafe.Pointer(&ovW)))
-			if okW == 0 {
-				if w, _, _ := procWaitForSingleObject.Call(evW, 300); w != waitObject0 {
-					procCancelIo.Call(h)
-					okAll = false
-					break
-				}
+			if err := writeOverlapped(h, evW, pkt, 300); err != nil {
+				okAll = false
+				break
 			}
-
-			ackBuf := make([]byte, 20)
-			ovR := overlapped{hEvent: evR}
-			var rb uint32
-			okR, _, _ := procReadFile.Call(h, uintptr(unsafe.Pointer(&ackBuf[0])), 20, uintptr(unsafe.Pointer(&rb)), uintptr(unsafe.Pointer(&ovR)))
-			if okR == 0 {
-				if w, _, _ := procWaitForSingleObject.Call(evR, 300); w != waitObject0 {
-					procCancelIo.Call(h)
-				}
+			if _, err := readOverlapped(h, evR, ackBuf, 300); err != nil {
+				okAll = false
+				break
 			}
 		}
 
@@ -412,7 +498,15 @@ func QueryAtkConfig() (AtkConfig, error) {
 	}
 
 	readReg := func(p string, cmd, addrLo, length byte) ([]byte, error) {
-		return exchangeReport(p, makeAtkReq(cmd, 0x00, 0x00, addrLo, length, nil), 17, 0x08)
+		return exchangeReport(p, makeAtkReq(cmd, 0x00, 0x00, addrLo, length, nil), 17, func(b []byte) bool {
+			if len(b) < 6 || b[0] != 0x08 || b[1] != cmd {
+				return false
+			}
+			if cmd == 0x08 && b[4] != addrLo {
+				return false
+			}
+			return true
+		})
 	}
 
 	for _, p := range paths {
@@ -461,10 +555,14 @@ func WriteAtkRegPair(addr uint16, val byte) error {
 	if len(paths) == 0 {
 		return fmt.Errorf("未检测到 ATK A9 鼠标")
 	}
-	req := makeAtkReq(0x07, 0x00, byte(addr>>8), byte(addr&0xFF), 0x02, []byte{val, 0x55 - val})
+	addrHi := byte(addr >> 8)
+	addrLo := byte(addr & 0xFF)
+	req := makeAtkReq(0x07, 0x00, addrHi, addrLo, 0x02, []byte{val, 0x55 - val})
 	for _, p := range paths {
-		resp, err := exchangeReport(p, req, 17, 0x08)
-		if err == nil && len(resp) >= 3 && resp[2] == 0x00 {
+		_, err := exchangeReport(p, req, 17, func(b []byte) bool {
+			return len(b) >= 5 && b[0] == 0x08 && b[1] == 0x07 && b[2] == 0x00 && b[4] == addrLo
+		})
+		if err == nil {
 			return nil
 		}
 	}
@@ -472,6 +570,9 @@ func WriteAtkRegPair(addr uint16, val byte) error {
 }
 
 func WriteAtkDpiValue(stage byte, dpi int) error {
+	if stage >= 4 {
+		return fmt.Errorf("无效的 DPI 档位: %d", stage)
+	}
 	atkMu.Lock()
 	defer atkMu.Unlock()
 	var paths []string
@@ -486,8 +587,10 @@ func WriteAtkDpiValue(stage byte, dpi int) error {
 	addrLo := byte(0x0C + stage*4)
 	req := makeAtkReq(0x07, 0x00, 0x00, addrLo, 0x04, []byte{raw, raw, 0x00, chk})
 	for _, p := range paths {
-		resp, err := exchangeReport(p, req, 17, 0x08)
-		if err == nil && len(resp) >= 3 && resp[2] == 0x00 {
+		_, err := exchangeReport(p, req, 17, func(b []byte) bool {
+			return len(b) >= 5 && b[0] == 0x08 && b[1] == 0x07 && b[2] == 0x00 && b[4] == addrLo
+		})
+		if err == nil {
 			return nil
 		}
 	}
@@ -511,8 +614,10 @@ func QueryAtkA9() DeviceStatus {
 	req[1] = 0x04
 	req[16] = 0x49
 	for _, p := range paths {
-		resp, err := exchangeReport(p, req, 17, 0x08)
-		if err == nil && len(resp) >= 10 && resp[1] == 0x04 && resp[6] <= 100 {
+		resp, err := exchangeReport(p, req, 17, func(b []byte) bool {
+			return len(b) >= 10 && b[0] == 0x08 && b[1] == 0x04 && b[6] <= 100
+		})
+		if err == nil {
 			st.Battery = int(resp[6])
 			st.Charging = resp[7] != 0
 			st.VoltageMV = int(binary.BigEndian.Uint16(resp[8:10]))

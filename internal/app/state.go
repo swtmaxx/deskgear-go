@@ -103,7 +103,9 @@ type DeskGearApp struct {
 	LowBatThreshold *ui.Signal[float64]
 	LowBatRepeatMin *ui.Signal[float64]
 
-	quitting atomic.Bool
+	quitting    atomic.Bool
+	guiStarted  atomic.Bool
+	g87WriteSeq atomic.Uint64
 
 	postMu     sync.Mutex
 	lowBatMu   sync.Mutex
@@ -158,8 +160,12 @@ func NewDeskGearApp(macArg string, iconPNG []byte) *DeskGearApp {
 	return a
 }
 
-// runOnUI posts work onto the UI thread when a window is active, or invokes directly in headless tests.
+// runOnUI posts work onto the UI thread when a window is active.
+// During shutdown or after GUI windows are destroyed it drops late background callbacks.
 func (a *DeskGearApp) runOnUI(fn func()) {
+	if a.quitting.Load() {
+		return
+	}
 	a.postMu.Lock()
 	win := a.mainWin
 	fly := a.flyout
@@ -174,6 +180,9 @@ func (a *DeskGearApp) runOnUI(fn func()) {
 	}
 	if fly != nil && !fly.IsDestroyed() {
 		fly.Update(fn)
+		return
+	}
+	if a.guiStarted.Load() {
 		return
 	}
 	fn()
@@ -253,6 +262,34 @@ func (a *DeskGearApp) applyTwsState(st tws.State) {
 }
 
 func (a *DeskGearApp) applyPeripherals(g87 hid.DeviceStatus, gperf hid.G87Performance, atk hid.DeviceStatus, acfg hid.AtkConfig) {
+	// When a 2.4G receiver is still plugged in (Online=true) but the wireless device is asleep,
+	// queries time out with Battery=-1 / Valid=false. Keep the last known valid snapshot until
+	// the receiver is unplugged (!Online) or a fresh reading arrives.
+	if g87.Online {
+		prevSt := a.G87Status.Peek()
+		if g87.Battery < 0 && prevSt.Online && prevSt.Battery >= 0 {
+			g87.Battery = prevSt.Battery
+		}
+		if !gperf.Valid {
+			if prevPerf := a.G87Perf.Peek(); prevPerf.Valid {
+				gperf = prevPerf
+			}
+		}
+	}
+	if atk.Online {
+		prevSt := a.AtkStatus.Peek()
+		if atk.Battery < 0 && prevSt.Online && prevSt.Battery >= 0 {
+			atk.Battery = prevSt.Battery
+			atk.Charging = prevSt.Charging
+			atk.VoltageMV = prevSt.VoltageMV
+		}
+		if !acfg.Valid {
+			if prevCfg := a.AtkCfg.Peek(); prevCfg.Valid {
+				acfg = prevCfg
+			}
+		}
+	}
+
 	a.G87Status.Set(g87)
 	a.G87Perf.Set(gperf)
 	a.AtkStatus.Set(atk)
@@ -371,6 +408,7 @@ func (a *DeskGearApp) SetAnc(mode byte) {
 		a.ErrorMsg.Set("耳机尚未连接，请先点击重连蓝牙")
 		return
 	}
+	prevAnc := st.AncMode
 	a.AncPending.Set(true)
 	st.AncMode = int(mode)
 	a.TwsState.Set(st)
@@ -379,12 +417,27 @@ func (a *DeskGearApp) SetAnc(mode byte) {
 		if err := a.twsClient.SetAncMode(mode); err != nil {
 			a.runOnUI(func() {
 				a.AncPending.Set(false)
+				cur := a.TwsState.Peek()
+				if cur.AncMode == int(mode) {
+					cur.AncMode = prevAnc
+					a.TwsState.Set(cur)
+				}
 				a.ErrorMsg.Set(err.Error())
 			})
 			return
 		}
 		time.Sleep(150 * time.Millisecond)
-		_ = a.twsClient.RefreshAll()
+		if err := a.twsClient.RefreshAll(); err != nil {
+			a.runOnUI(func() {
+				a.AncPending.Set(false)
+				a.ErrorMsg.Set(err.Error())
+			})
+			return
+		}
+		time.Sleep(1200 * time.Millisecond)
+		a.runOnUI(func() {
+			a.AncPending.Set(false)
+		})
 	}()
 }
 
@@ -394,12 +447,20 @@ func (a *DeskGearApp) SetEq(eq byte) {
 		a.ErrorMsg.Set("耳机尚未连接")
 		return
 	}
+	prevEq := st.EqMode
 	st.EqMode = int(eq)
 	a.TwsState.Set(st)
 	a.ErrorMsg.Set("")
 	go func() {
 		if err := a.twsClient.SetEqMode(eq); err != nil {
-			a.runOnUI(func() { a.ErrorMsg.Set(err.Error()) })
+			a.runOnUI(func() {
+				cur := a.TwsState.Peek()
+				if cur.EqMode == int(eq) {
+					cur.EqMode = prevEq
+					a.TwsState.Set(cur)
+				}
+				a.ErrorMsg.Set(err.Error())
+			})
 		}
 	}()
 }
@@ -410,12 +471,20 @@ func (a *DeskGearApp) SetWearDetect(on bool) {
 		a.ErrorMsg.Set("耳机尚未连接")
 		return
 	}
+	prevOn := st.WearDetectEnabled
 	st.WearDetectKnown = true
 	st.WearDetectEnabled = on
 	a.TwsState.Set(st)
 	go func() {
 		if err := a.twsClient.SetWearDetection(on); err != nil {
-			a.runOnUI(func() { a.ErrorMsg.Set(err.Error()) })
+			a.runOnUI(func() {
+				cur := a.TwsState.Peek()
+				if cur.WearDetectEnabled == on {
+					cur.WearDetectEnabled = prevOn
+					a.TwsState.Set(cur)
+				}
+				a.ErrorMsg.Set(err.Error())
+			})
 		}
 	}()
 }
@@ -426,11 +495,17 @@ func (a *DeskGearApp) ToggleFindRing() {
 		a.ErrorMsg.Set("耳机尚未连接")
 		return
 	}
-	next := !a.FindRinging.Peek()
+	prev := a.FindRinging.Peek()
+	next := !prev
 	a.FindRinging.Set(next)
 	go func() {
 		if err := a.twsClient.SetFindRing(next); err != nil {
-			a.runOnUI(func() { a.ErrorMsg.Set(err.Error()) })
+			a.runOnUI(func() {
+				if a.FindRinging.Peek() == next {
+					a.FindRinging.Set(prev)
+				}
+				a.ErrorMsg.Set(err.Error())
+			})
 		}
 	}()
 }
@@ -483,13 +558,20 @@ func (a *DeskGearApp) UpdateG87Perf(mutate func(*hid.G87Performance)) {
 	}
 	mutate(&perf)
 	a.G87Perf.Set(perf)
+	a.G87ModeName.Set(hid.G87LightModeName(perf.LightMode))
 	a.ErrorMsg.Set("")
-	go func(p hid.G87Performance) {
+	seq := a.g87WriteSeq.Add(1)
+	go func(p hid.G87Performance, mySeq uint64) {
+		if a.g87WriteSeq.Load() != mySeq {
+			return
+		}
 		if err := hid.WriteG87Performance(p); err != nil {
 			a.runOnUI(func() { a.ErrorMsg.Set(err.Error()) })
 		}
-		a.RefreshPeripheralsAsync()
-	}(perf)
+		if a.g87WriteSeq.Load() == mySeq {
+			a.RefreshPeripheralsAsync()
+		}
+	}(perf, seq)
 }
 
 func (a *DeskGearApp) WriteAtkReg(addr uint16, val byte, mutate func(*hid.AtkConfig)) {
@@ -513,6 +595,10 @@ func (a *DeskGearApp) WriteAtkReg(addr uint16, val byte, mutate func(*hid.AtkCon
 }
 
 func (a *DeskGearApp) WriteAtkDpi(stage byte, dpi int) {
+	if stage >= 4 {
+		a.ErrorMsg.Set(fmt.Sprintf("无效的 DPI 档位: %d", stage))
+		return
+	}
 	if dpi < 100 {
 		dpi = 100
 	}
@@ -524,9 +610,7 @@ func (a *DeskGearApp) WriteAtkDpi(stage byte, dpi int) {
 		a.ErrorMsg.Set("ATK A9 配置尚未读取完成，请先移动一下鼠标或点击刷新")
 		return
 	}
-	if int(stage) < 4 {
-		cfg.DpiValues[stage] = dpi
-	}
+	cfg.DpiValues[stage] = dpi
 	a.AtkCfg.Set(cfg)
 	a.AtkDpiSliderVal.Set(float64(dpi))
 	a.ErrorMsg.Set("")

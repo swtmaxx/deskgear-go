@@ -29,6 +29,24 @@ func (a *DeskGearApp) card(children func()) ui.Element {
 	})).Children(children)
 }
 
+// fillCard renders a card that stretches vertically to fill its parent column.
+func (a *DeskGearApp) fillCard(children func()) ui.Element {
+	return ui.Column().Style(s.Dynamic(func() s.Attr {
+		p := a.pal()
+		return s.Of(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Grow(1),
+			s.Padding(16),
+			s.Gap(10),
+			s.Radius(12),
+			s.Background(p.Surface),
+			s.BorderWidth(1),
+			s.BorderColor(p.Border),
+		)
+	})).Children(children)
+}
+
 func (a *DeskGearApp) sectionTitle(title string) ui.Element {
 	return ui.Text(title).Style(s.Dynamic(func() s.Attr {
 		p := a.pal()

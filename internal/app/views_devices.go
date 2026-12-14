@@ -56,7 +56,7 @@ func (a *DeskGearApp) overviewView() {
 		ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Stretch)).Children(func() {
 			// Card 1: Earbuds
 			ui.Column().Style(s.Width(0), s.Grow(1)).Children(func() {
-				a.card(func() {
+				a.fillCard(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 						ui.Text("vivo TWS 3e").Style(s.Grow(1), s.FontSize(15), s.FontWeight(s.Bold))
 						a.statusPill(func() bool { return a.TwsState.Get().Connected }, "已连接", "未连接")
@@ -84,7 +84,7 @@ func (a *DeskGearApp) overviewView() {
 
 			// Card 2: Keyboard
 			ui.Column().Style(s.Width(0), s.Grow(1)).Children(func() {
-				a.card(func() {
+				a.fillCard(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 						ui.Text("迈从 G87 键盘").Style(s.Grow(1), s.FontSize(15), s.FontWeight(s.Bold))
 						a.statusPill(func() bool { return a.G87Status.Get().Online }, "在线", "离线")
@@ -125,7 +125,7 @@ func (a *DeskGearApp) overviewView() {
 
 			// Card 3: Mouse
 			ui.Column().Style(s.Width(0), s.Grow(1)).Children(func() {
-				a.card(func() {
+				a.fillCard(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 						ui.Text("ATK A9 NK 鼠标").Style(s.Grow(1), s.FontSize(15), s.FontWeight(s.Bold))
 						a.statusPill(func() bool { return a.AtkStatus.Get().Online }, "在线", "离线")
@@ -500,16 +500,18 @@ func (a *DeskGearApp) mouseView() {
 	})
 
 	watchChange(a.AtkDpiSliderVal.Get, func(val float64) {
+		if cancelDpi != nil {
+			cancelDpi()
+			cancelDpi = nil
+		}
 		cur := a.AtkCfg.Peek()
 		target := int(val + 0.5)
 		if !cur.Valid || int(cur.ActiveDpi) >= 4 || cur.DpiValues[cur.ActiveDpi] == target {
 			return
 		}
-		if cancelDpi != nil {
-			cancelDpi()
-		}
 		stage := cur.ActiveDpi
 		cancelDpi = c.After(220*time.Millisecond, func() {
+			cancelDpi = nil
 			latest := a.AtkCfg.Peek()
 			if latest.Valid && latest.ActiveDpi == stage && latest.DpiValues[stage] != target {
 				a.WriteAtkDpi(stage, target)

@@ -78,6 +78,18 @@ func main() {
 	flag.Parse()
 
 	if *status || *anc >= 0 || *eq >= 0 || *find >= 0 {
+		if *anc >= 0 && *anc != 0 && *anc != 1 && *anc != 2 {
+			fmt.Fprintf(os.Stderr, "无效的 --anc 参数: %d（仅支持 0=降噪, 1=关闭, 2=通透）\n", *anc)
+			os.Exit(2)
+		}
+		if *eq >= 0 && *eq != 0 && *eq != 1 && *eq != 2 && *eq != 3 && *eq != 5 {
+			fmt.Fprintf(os.Stderr, "无效的 --eq 参数: %d（仅支持 0=标准, 1=人声, 2=低音, 3=高音, 5=听书）\n", *eq)
+			os.Exit(2)
+		}
+		if *find >= 0 && *find != 0 && *find != 1 {
+			fmt.Fprintf(os.Stderr, "无效的 --find 参数: %d（仅支持 0=停止, 1=响铃）\n", *find)
+			os.Exit(2)
+		}
 		os.Exit(runCLI(*mac, *anc, *eq, *find))
 	}
 

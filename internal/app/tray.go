@@ -13,6 +13,7 @@ import (
 
 // Run starts the DeskGear GUI application, tray icon, and background polling.
 func (a *DeskGearApp) Run(startInTray bool) error {
+	a.guiStarted.Store(true)
 	if !mygo.App.RequestSingleInstanceLock() {
 		return nil
 	}
@@ -81,7 +82,10 @@ func (a *DeskGearApp) Run(startInTray bool) error {
 		}
 
 		win.OnClose(func(e *mygo.CloseEvent) {
-			if !a.quitting.Load() && a.MinimizeToTray.Peek() && a.tray != nil {
+			a.postMu.Lock()
+			hasTray := a.tray != nil
+			a.postMu.Unlock()
+			if !a.quitting.Load() && a.MinimizeToTray.Peek() && hasTray {
 				e.PreventDefault()
 				win.Hide()
 			}
@@ -92,6 +96,12 @@ func (a *DeskGearApp) Run(startInTray bool) error {
 		a.postMu.Unlock()
 
 		a.setupTray()
+		a.postMu.Lock()
+		hasTray := a.tray != nil
+		a.postMu.Unlock()
+		if startInTray && !hasTray {
+			win.Show()
+		}
 		a.applyWindowPrefs()
 
 		// Kick off initial hardware discovery and 60s refresh loop.

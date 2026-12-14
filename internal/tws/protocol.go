@@ -250,6 +250,9 @@ func (c *Client) consumeBuffer(pending []byte) []byte {
 			}
 			extLen := int(binary.BigEndian.Uint16(pending[cursor+3 : cursor+5]))
 			total := 9 + extLen
+			if flags&0x01 != 0 {
+				total++
+			}
 			if len(pending)-cursor < total {
 				break
 			}
@@ -310,7 +313,7 @@ func (c *Client) handleVivoFrame(cmd uint16, payload []byte) {
 			c.state.CaseCharging = chg&0x04 != 0
 			updated = true
 		}
-	case 0x8230:
+	case 0x8230, 0x8130:
 		if len(payload) >= 2 && payload[0] == 0x00 {
 			c.state.AncMode = int(payload[1])
 			updated = true

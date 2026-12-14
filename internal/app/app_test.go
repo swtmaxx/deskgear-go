@@ -161,3 +161,39 @@ func TestPeripheralRefreshDoesNotTriggerSpuriousWrites(t *testing.T) {
 		t.Fatalf("unexpected error from spurious HID write on refresh: %q", errMsg)
 	}
 }
+
+func TestSleepRefreshPreservesCachedPeripheralConfig(t *testing.T) {
+	a := NewDeskGearApp("", nil)
+	a.applyPeripherals(
+		hid.DeviceStatus{Name: "迈从 G87 键盘", Online: true, Battery: 80},
+		hid.G87Performance{Valid: true, RateVal: 3, LightMode: 2, Brightness: 4},
+		hid.DeviceStatus{Name: "ATK A9 NK 鼠标", Online: true, Battery: 70, VoltageMV: 3980},
+		hid.AtkConfig{Valid: true, ActiveDpi: 1, DpiValues: [4]int{800, 1600, 2400, 3200}, PollingCode: 0x01},
+	)
+
+	// Simulate wireless devices entering sleep (receiver still Online, queries time out).
+	a.applyPeripherals(
+		hid.DeviceStatus{Name: "迈从 G87 键盘", Online: true, Battery: -1},
+		hid.G87Performance{},
+		hid.DeviceStatus{Name: "ATK A9 NK 鼠标", Online: true, Battery: -1},
+		hid.AtkConfig{},
+	)
+
+	if !a.G87Perf.Peek().Valid || a.G87Status.Peek().Battery != 80 {
+		t.Fatalf("expected cached G87 state to persist during sleep: status=%+v perf=%+v", a.G87Status.Peek(), a.G87Perf.Peek())
+	}
+	if !a.AtkCfg.Peek().Valid || a.AtkStatus.Peek().Battery != 70 {
+		t.Fatalf("expected cached ATK state to persist during sleep: status=%+v cfg=%+v", a.AtkStatus.Peek(), a.AtkCfg.Peek())
+	}
+
+	// Unplugging the receiver (!Online) should clear cached config.
+	a.applyPeripherals(
+		hid.DeviceStatus{Name: "迈从 G87 键盘", Online: false, Battery: -1},
+		hid.G87Performance{},
+		hid.DeviceStatus{Name: "ATK A9 NK 鼠标", Online: false, Battery: -1},
+		hid.AtkConfig{},
+	)
+	if a.G87Perf.Peek().Valid || a.AtkCfg.Peek().Valid {
+		t.Fatalf("expected cached configs to clear when receiver is offline")
+	}
+}

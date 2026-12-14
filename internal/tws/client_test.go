@@ -37,3 +37,19 @@ func TestConsumeBufferAndState(t *testing.T) {
 		t.Fatalf("expected both ears in-ear, got %+v", s)
 	}
 }
+
+func TestAncSetAckAndExtendedFrameWithChecksum(t *testing.T) {
+	c := NewClient(nil)
+	// Extended length frame with flags=0x03 (extended + checksum), extLen=2 => total = 9 + 2 + 1 = 12 bytes
+	extFrame := []byte{0xFF, 0x03, 0x03, 0x00, 0x02, 0x00, 0x0A, 0x00, 0x01, 0xAA, 0xBB, 0xCC}
+	ackFrame := BuildFrame(3, VendorVivo, 0x8130, []byte{0x00, 0x02})
+	stream := append(extFrame, ackFrame...)
+
+	rem := c.consumeBuffer(stream)
+	if len(rem) != 0 {
+		t.Fatalf("expected empty remainder, got %d bytes", len(rem))
+	}
+	if got := c.GetState().AncMode; got != 2 {
+		t.Fatalf("expected AncMode=2 from 0x8130 ACK, got %d", got)
+	}
+}

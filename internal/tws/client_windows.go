@@ -36,6 +36,7 @@ var (
 	procConnect     = ws2_32.NewProc("connect")
 	procSend        = ws2_32.NewProc("send")
 	procRecv        = ws2_32.NewProc("recv")
+	procShutdown    = ws2_32.NewProc("shutdown")
 	procCloseSocket = ws2_32.NewProc("closesocket")
 	procWSAGetErr   = ws2_32.NewProc("WSAGetLastError")
 
@@ -114,6 +115,13 @@ func (c *Client) ensureWSA() error {
 	return nil
 }
 
+func wsaErrCode(lastErr error) uintptr {
+	if errno, ok := lastErr.(syscall.Errno); ok && errno != 0 {
+		return uintptr(errno)
+	}
+	return 0
+}
+
 // Connect establishes an RFCOMM connection to the vivo TWS 3e earbuds.
 func (c *Client) Connect(mac string) error {
 	c.connectMu.Lock()
@@ -135,10 +143,9 @@ func (c *Client) Connect(mac string) error {
 		return err
 	}
 
-	sock, _, _ := procSocket.Call(afBth, sockStream, bthProtoRfcomm)
+	sock, _, lastErr := procSocket.Call(afBth, sockStream, bthProtoRfcomm)
 	if sock == invalidSocket {
-		errCode, _, _ := procWSAGetErr.Call()
-		return fmt.Errorf("创建蓝牙 Socket 失败 (WSA %d)", errCode)
+		return fmt.Errorf("创建蓝牙 Socket 失败 (WSA %d)", wsaErrCode(lastErr))
 	}
 
 	timeout := int32(1000)
@@ -146,9 +153,9 @@ func (c *Client) Connect(mac string) error {
 	procSetSockOpt.Call(sock, solSocket, soSndTimeo, uintptr(unsafe.Pointer(&timeout)), 4)
 
 	addr := packSockAddrBth(macVal)
-	rc, _, _ := procConnect.Call(sock, uintptr(unsafe.Pointer(&addr[0])), uintptr(len(addr)))
+	rc, _, lastErr := procConnect.Call(sock, uintptr(unsafe.Pointer(&addr[0])), uintptr(len(addr)))
 	if rc != 0 {
-		errCode, _, _ := procWSAGetErr.Call()
+		errCode := wsaErrCode(lastErr)
 		procCloseSocket.Call(sock)
 		if errCode == wsaEAddrInUse {
 			return errors.New("蓝牙控制通道已被占用 (WSA 10048)，请先关闭其他控制台窗口再试。")
@@ -166,6 +173,7 @@ func (c *Client) Connect(mac string) error {
 	stopCh := c.stopCh
 	doneCh := c.doneCh
 	c.mu.Unlock()
+	c.emit()
 
 	go c.readerLoop(sock, stopCh, doneCh)
 
@@ -195,7 +203,10 @@ func (c *Client) Disconnect() {
 		close(stopCh)
 	}
 	if sock != invalidSocket {
+		procShutdown.Call(sock, 2) // SD_BOTH unblocks pending send/recv
+		c.sendMu.Lock()
 		procCloseSocket.Call(sock)
+		c.sendMu.Unlock()
 	}
 	if doneCh != nil {
 		select {
@@ -208,6 +219,10 @@ func (c *Client) Disconnect() {
 
 // SendCmd transmits a single GAIA/vivo command frame over RFCOMM.
 func (c *Client) SendCmd(ver byte, vendor, cmd uint16, payload []byte) error {
+	frame := BuildFrame(ver, vendor, cmd, payload)
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+
 	c.mu.Lock()
 	sock := c.sock
 	c.mu.Unlock()
@@ -215,13 +230,9 @@ func (c *Client) SendCmd(ver byte, vendor, cmd uint16, payload []byte) error {
 		return errors.New("尚未连接耳机")
 	}
 
-	frame := BuildFrame(ver, vendor, cmd, payload)
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	sent, _, _ := procSend.Call(sock, uintptr(unsafe.Pointer(&frame[0])), uintptr(len(frame)), 0)
+	sent, _, lastErr := procSend.Call(sock, uintptr(unsafe.Pointer(&frame[0])), uintptr(len(frame)), 0)
 	if int32(sent) < 0 {
-		errCode, _, _ := procWSAGetErr.Call()
-		return fmt.Errorf("发送指令失败 (WSA %d)", errCode)
+		return fmt.Errorf("发送指令失败 (WSA %d)", wsaErrCode(lastErr))
 	}
 	return nil
 }
@@ -259,10 +270,18 @@ func (c *Client) readerLoop(sock uintptr, stopCh <-chan struct{}, doneCh chan<- 
 		}
 	}
 
+	shouldClose := false
 	c.mu.Lock()
 	if c.sock == sock {
+		c.sock = invalidSocket
 		c.state.Connected = false
+		shouldClose = true
 	}
 	c.mu.Unlock()
+	if shouldClose {
+		c.sendMu.Lock()
+		procCloseSocket.Call(sock)
+		c.sendMu.Unlock()
+	}
 	c.emit()
 }
