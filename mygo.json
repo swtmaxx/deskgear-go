@@ -1,0 +1,6 @@
+{
+  "name": "DeskGear",
+  "identifier": "com.deskgear.controller",
+  "version": "1.0.0",
+  "out": "build"
+}
