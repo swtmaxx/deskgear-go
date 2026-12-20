@@ -2,6 +2,7 @@ package app
 
 import (
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -195,5 +196,69 @@ func TestSleepRefreshPreservesCachedPeripheralConfig(t *testing.T) {
 	)
 	if a.G87Perf.Peek().Valid || a.AtkCfg.Peek().Valid {
 		t.Fatalf("expected cached configs to clear when receiver is offline")
+	}
+}
+
+func TestLowBatTemporaryMuteAndExpiry(t *testing.T) {
+	a := NewDeskGearApp("", nil)
+	now := time.Date(2026, 12, 20, 15, 0, 0, 0, time.Local)
+	a.nowFn = func() time.Time { return now }
+
+	count := 0
+	a.notifyHook = func(title, body string) { count++ }
+	a.LowBatNotify.Set(true)
+	a.LowBatThreshold.Set(20)
+	a.LowBatRepeatMin.Set(0)
+
+	st := tws.DefaultState()
+	st.Connected = true
+	st.LeftBattery = 15
+
+	// Mute for 1 hour: low battery alert should be suppressed.
+	a.MuteLowBat(time.Hour)
+	if !a.IsLowBatMuted() {
+		t.Fatal("expected IsLowBatMuted() == true after MuteLowBat(1h)")
+	}
+	a.applyTwsState(st)
+	if count != 0 {
+		t.Fatalf("expected 0 alerts while muted, got %d", count)
+	}
+
+	// Still muted at +59m.
+	now = now.Add(59 * time.Minute)
+	a.applyTwsState(st)
+	if count != 0 {
+		t.Fatalf("expected 0 alerts at +59m, got %d", count)
+	}
+
+	// Past +60m: mute auto-clears and alert fires.
+	now = now.Add(2 * time.Minute)
+	a.applyTwsState(st)
+	if a.IsLowBatMuted() {
+		t.Fatal("expected mute to clear after expiry")
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 alert after mute expiry, got %d", count)
+	}
+
+	// UI test: Settings mute button and restore button.
+	tt := ui.NewTester(a.MainView, 900, 640)
+	if err := tt.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("1 小时"); err != nil {
+		t.Fatal(err)
+	}
+	if !a.IsLowBatMuted() {
+		t.Fatal("expected clicking '1 小时' to enable mute")
+	}
+	if err := tt.Click("恢复提醒"); err != nil {
+		t.Fatal(err)
+	}
+	if a.IsLowBatMuted() {
+		t.Fatal("expected clicking '恢复提醒' to clear mute")
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
 	}
 }

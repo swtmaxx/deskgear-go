@@ -102,6 +102,7 @@ type DeskGearApp struct {
 	LowBatNotify    *ui.Signal[bool]
 	LowBatThreshold *ui.Signal[float64]
 	LowBatRepeatMin *ui.Signal[float64]
+	LowBatMuteUntil *ui.Signal[time.Time]
 
 	quitting    atomic.Bool
 	guiStarted  atomic.Bool
@@ -110,6 +111,7 @@ type DeskGearApp struct {
 	postMu     sync.Mutex
 	lowBatMu   sync.Mutex
 	lastAlert  map[string]time.Time
+	nowFn      func() time.Time
 	notifyHook func(title, body string)
 }
 
@@ -149,7 +151,9 @@ func NewDeskGearApp(macArg string, iconPNG []byte) *DeskGearApp {
 		LowBatNotify:    ui.NewSignal(cfg.LowBatNotify),
 		LowBatThreshold: ui.NewSignal(float64(cfg.LowBatThreshold)),
 		LowBatRepeatMin: ui.NewSignal(float64(cfg.LowBatRepeatMin)),
+		LowBatMuteUntil: ui.NewSignal(time.Time{}),
 		lastAlert:       make(map[string]time.Time),
+		nowFn:           time.Now,
 	}
 
 	a.twsClient = tws.NewClient(func(st tws.State) {
@@ -631,9 +635,46 @@ func (a *DeskGearApp) ToggleAutoStart(enabled bool) {
 	a.StatusMsg.Set(map[bool]string{true: "已开启开机自启", false: "已关闭开机自启"}[enabled])
 }
 
+func (a *DeskGearApp) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
+	}
+	return time.Now()
+}
+
+// MuteLowBat temporarily disables low-battery notifications for duration d.
+// Passing d <= 0 clears any active temporary mute immediately.
+func (a *DeskGearApp) MuteLowBat(d time.Duration) {
+	if d <= 0 {
+		a.LowBatMuteUntil.Set(time.Time{})
+		a.StatusMsg.Set("已恢复低电量提醒")
+		return
+	}
+	until := a.now().Add(d)
+	a.LowBatMuteUntil.Set(until)
+	a.StatusMsg.Set(fmt.Sprintf("已临时关闭低电量提醒至 %s", until.Format("15:04")))
+}
+
+// IsLowBatMuted reports whether low-battery notifications are currently temporarily muted.
+func (a *DeskGearApp) IsLowBatMuted() bool {
+	until := a.LowBatMuteUntil.Peek()
+	return !until.IsZero() && a.now().Before(until)
+}
+
+// LowBatMuteUntilTime returns the active mute expiry time, subscribing to LowBatMuteUntil.
+func (a *DeskGearApp) lowBatMuteActive(until time.Time) bool {
+	return !until.IsZero() && a.now().Before(until)
+}
+
 func (a *DeskGearApp) checkBatteryAlert() {
 	if !a.LowBatNotify.Peek() {
 		return
+	}
+	if until := a.LowBatMuteUntil.Peek(); !until.IsZero() {
+		if a.now().Before(until) {
+			return
+		}
+		a.LowBatMuteUntil.Set(time.Time{})
 	}
 	thr := int(a.LowBatThreshold.Peek() + 0.5)
 	if thr <= 0 {
@@ -670,7 +711,7 @@ func (a *DeskGearApp) checkBatteryAlert() {
 	inspect(g87.Online, g87.Battery, g87.Charging, "g87", "G87 键盘")
 	inspect(atk.Online, atk.Battery, atk.Charging, "atk", "ATK A9 鼠标")
 
-	now := time.Now()
+	now := a.now()
 	a.lowBatMu.Lock()
 	for _, k := range resetKeys {
 		delete(a.lastAlert, k)

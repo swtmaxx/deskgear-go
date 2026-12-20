@@ -128,20 +128,8 @@ func (a *DeskGearApp) setupTray() {
 	a.tray = tray
 	a.postMu.Unlock()
 
-	menu := mygo.NewMenu([]*mygo.MenuItem{
-		{Label: "显示快捷浮窗 (Mini)", Click: func(*mygo.MenuItem, *mygo.Window) { a.ToggleFlyout() }},
-		{Label: "打开 DeskGear 主面板", Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWindow() }},
-		mygo.Separator(),
-		{Label: "耳机：开启降噪", Click: func(*mygo.MenuItem, *mygo.Window) { a.SetAnc(0x00) }},
-		{Label: "耳机：通透模式", Click: func(*mygo.MenuItem, *mygo.Window) { a.SetAnc(0x02) }},
-		{Label: "耳机：关闭降噪", Click: func(*mygo.MenuItem, *mygo.Window) { a.SetAnc(0x01) }},
-		mygo.Separator(),
-		{Label: "立即刷新设备状态", Click: func(*mygo.MenuItem, *mygo.Window) { a.RefreshAllAsync() }},
-		{Label: "退出 DeskGear", Click: func(*mygo.MenuItem, *mygo.Window) { a.ForceQuit() }},
-	})
-
 	if runtime.GOOS == "linux" {
-		tray.SetMenu(menu)
+		tray.SetMenu(a.buildTrayMenu())
 	} else {
 		tray.OnClick(func() { a.ToggleFlyout() })
 		tray.OnRightClick(func() {
@@ -153,7 +141,7 @@ func (a *DeskGearApp) setupTray() {
 			}
 			// On Windows, mygo automatically calls PopUpMenu right after OnRightClick
 			// whenever t.menu != nil; calling PopUpMenu manually here would open it twice.
-			tray.SetMenu(menu)
+			tray.SetMenu(a.buildTrayMenu())
 		})
 	}
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
@@ -165,6 +153,39 @@ func (a *DeskGearApp) setupTray() {
 			tr.Destroy()
 		}
 	})
+}
+
+func (a *DeskGearApp) buildTrayMenu() *mygo.Menu {
+	muteSub := []*mygo.MenuItem{
+		{Label: "30 分钟", Click: func(*mygo.MenuItem, *mygo.Window) { a.MuteLowBat(30 * time.Minute) }},
+		{Label: "1 小时", Click: func(*mygo.MenuItem, *mygo.Window) { a.MuteLowBat(1 * time.Hour) }},
+		{Label: "2 小时", Click: func(*mygo.MenuItem, *mygo.Window) { a.MuteLowBat(2 * time.Hour) }},
+		{Label: "4 小时", Click: func(*mygo.MenuItem, *mygo.Window) { a.MuteLowBat(4 * time.Hour) }},
+	}
+
+	items := []*mygo.MenuItem{
+		{Label: "显示快捷浮窗 (Mini)", Click: func(*mygo.MenuItem, *mygo.Window) { a.ToggleFlyout() }},
+		{Label: "打开 DeskGear 主面板", Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowMainWindow() }},
+		mygo.Separator(),
+		{Label: "耳机：开启降噪", Click: func(*mygo.MenuItem, *mygo.Window) { a.SetAnc(0x00) }},
+		{Label: "耳机：通透模式", Click: func(*mygo.MenuItem, *mygo.Window) { a.SetAnc(0x02) }},
+		{Label: "耳机：关闭降噪", Click: func(*mygo.MenuItem, *mygo.Window) { a.SetAnc(0x01) }},
+		mygo.Separator(),
+	}
+	if a.IsLowBatMuted() {
+		until := a.LowBatMuteUntil.Peek()
+		items = append(items, &mygo.MenuItem{
+			Label: "恢复低电提醒（静音至 " + until.Format("15:04") + "）",
+			Click: func(*mygo.MenuItem, *mygo.Window) { a.MuteLowBat(0) },
+		})
+	}
+	items = append(items,
+		&mygo.MenuItem{Label: "临时关闭低电提醒", Submenu: muteSub},
+		mygo.Separator(),
+		&mygo.MenuItem{Label: "立即刷新设备状态", Click: func(*mygo.MenuItem, *mygo.Window) { a.RefreshAllAsync() }},
+		&mygo.MenuItem{Label: "退出 DeskGear", Click: func(*mygo.MenuItem, *mygo.Window) { a.ForceQuit() }},
+	)
+	return mygo.NewMenu(items)
 }
 
 func (a *DeskGearApp) refreshTrayTooltip() {

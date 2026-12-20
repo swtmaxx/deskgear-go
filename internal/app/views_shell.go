@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -326,6 +327,18 @@ func (a *DeskGearApp) MiniFlyoutView() {
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12), s.Gap(10)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 			ui.Text("DeskGear 快捷面板").Style(s.Grow(1), s.FontSize(14), s.FontWeight(s.Bold))
+			ui.Button(func() string {
+				if a.lowBatMuteActive(a.LowBatMuteUntil.Get()) {
+					return "恢复提醒"
+				}
+				return "静音1h"
+			}).Style(s.Padding(4, 8), s.FontSize(11), s.Radius(6)).OnClick(func() {
+				if a.IsLowBatMuted() {
+					a.MuteLowBat(0)
+				} else {
+					a.MuteLowBat(time.Hour)
+				}
+			})
 			ui.Button("刷新").Style(s.Padding(4, 10), s.FontSize(11), s.Radius(6)).OnClick(func() {
 				a.RefreshAllAsync()
 			})

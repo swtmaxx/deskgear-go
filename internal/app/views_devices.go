@@ -800,6 +800,35 @@ func (a *DeskGearApp) settingsView() {
 					a.TestNotify()
 				})
 			})
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(4, 0, 0, 0)).Children(func() {
+				mutedText(a, func() string {
+					until := a.LowBatMuteUntil.Get()
+					if a.lowBatMuteActive(until) {
+						return fmt.Sprintf("临时静音：至 %s", until.Format("15:04"))
+					}
+					return "临时静音：未开启"
+				})
+				ui.Spacer()
+				for _, opt := range []struct {
+					label string
+					dur   time.Duration
+				}{
+					{"30 分钟", 30 * time.Minute},
+					{"1 小时", 1 * time.Hour},
+					{"2 小时", 2 * time.Hour},
+					{"4 小时", 4 * time.Hour},
+				} {
+					d := opt.dur
+					ui.Button(opt.label).Style(s.Padding(4, 10), s.FontSize(12), s.Radius(6)).OnClick(func() {
+						a.MuteLowBat(d)
+					})
+				}
+				ui.Show(func() bool { return a.lowBatMuteActive(a.LowBatMuteUntil.Get()) }, func() {
+					ui.PrimaryButton("恢复提醒").Style(s.Padding(4, 10), s.FontSize(12), s.Radius(6)).OnClick(func() {
+						a.MuteLowBat(0)
+					})
+				})
+			})
 		})
 
 		a.card(func() {
